@@ -1,20 +1,24 @@
 from support_store import init_schema as init_support_schema, incoming as support_incoming, outgoing_command as support_outgoing, assign_topic as support_assign_topic, topics as support_topics
 from bot_growth import source_from_args, resolve_uid
 import bot_journeys
+import vip_store
+from vip_flow import affiliation_status, is_progress_action, normalize_email, member_is_present
+from vip_handlers import VipOnboarding
 import os
 import re
 import sys
 import time
 import fcntl
 import asyncio
+import threading
 from datetime import date
 
 import requests
 import mysql.connector
 from dotenv import load_dotenv
 from telegram import BotCommand, BotCommandScopeChat, BotCommandScopeDefault, InlineKeyboardButton, InlineKeyboardMarkup, Update
-from telegram.error import TelegramError
-from telegram.ext import ApplicationBuilder, CallbackQueryHandler, ChatMemberHandler, CommandHandler, MessageHandler, filters, ContextTypes
+from telegram.error import TelegramError, RetryAfter
+from telegram.ext import ApplicationBuilder, CallbackQueryHandler, ChatJoinRequestHandler, ChatMemberHandler, CommandHandler, MessageHandler, filters, ContextTypes
 
 load_dotenv()
 
@@ -32,6 +36,7 @@ EXNESS_USER_AGENT = "bot-felipe-exness/1.0"
 
 token_cache = None
 token_expiry = 0
+token_lock = threading.RLock()
 lock_file = None
 TOKEN_TTL = 1500  # renova o token a cada 25 minutos (antes de expirar)
 
@@ -60,7 +65,9 @@ def get_db():
         port=int(os.getenv("MYSQL_PORT", 3306)),
         user=os.getenv("MYSQL_USER", "root"),
         password=os.getenv("MYSQL_PASSWORD", ""),
-        database=os.getenv("MYSQL_DATABASE", "botexness")
+        database=os.getenv("MYSQL_DATABASE", "botexness"),
+        connection_timeout=10,
+        charset="utf8mb4"
     )
 
 
@@ -449,23 +456,9 @@ def resolver_uid_novo_cliente(client_uid, telegram_id):
 
 
 def aprovar_usuario(telegram_id: int, email: str, client_uid=None):
-    if not usuario_aprovado(telegram_id):
-        client_uid = resolver_uid_novo_cliente(client_uid, telegram_id)
-    conn = get_db()
-    cursor = conn.cursor()
-    cursor.execute(
-        """
-        INSERT INTO usuarios_aprovados (telegram_id, email, client_uid)
-        VALUES (%s, %s, %s)
-        ON DUPLICATE KEY UPDATE
-            email = VALUES(email),
-            client_uid = VALUES(client_uid)
-        """,
-        (telegram_id, email, client_uid)
-    )
-    conn.commit()
-    cursor.close()
-    conn.close()
+    # O UID verificado pode ser abreviado. A guarda reconhece prefixos sem
+    # paginar o relatorio completo antes de liberar o cadastro.
+    vip_store.approve(telegram_id, email, client_uid)
 
 
 def estatisticas_usuarios():
@@ -616,10 +609,9 @@ def headers_exness(token=None):
 
 def resumo_erro_response(response):
     content_type = response.headers.get("content-type", "")
-    body = response.text.replace("\n", " ").strip()
-    if "text/html" in content_type and "<script" in body:
+    if "text/html" in content_type:
         return f"HTTP {response.status_code}: resposta HTML/Cloudflare em vez de JSON"
-    return f"HTTP {response.status_code}: {body[:200]}"
+    return f"HTTP {response.status_code} ({content_type or 'formato não informado'})"
 
 
 def valor_verdadeiro(valor):
@@ -638,17 +630,7 @@ def valor_verdadeiro(valor):
 
 
 def afiliacao_confirmada(data):
-    if not isinstance(data, dict):
-        return False
-
-    for chave in ("affiliation", "is_affiliated", "affiliated", "partner_affiliation"):
-        if chave in data and valor_verdadeiro(data[chave]):
-            return True
-
-    # Algumas respostas da Exness indicam o cliente pelo UID, mesmo sem o campo
-    # booleano "affiliation". Se a API achou um client_uid nessa rota, tratamos
-    # como vínculo suficiente para liberar o acesso.
-    return bool(data.get("client_uid"))
+    return affiliation_status(data) == "vinculado"
 
 
 def resumo_dados_afiliacao(data):
@@ -666,7 +648,14 @@ def resumo_dados_afiliacao(data):
     return f"campos retornados: {', '.join(sorted(data.keys())[:10])}"
 
 
-def login_exness(force=False):
+def login_exness(force=False, invalid_token=None):
+    with token_lock:
+        if force and invalid_token and token_cache and token_cache != invalid_token and time.time() < token_expiry:
+            return token_cache
+        return _login_exness(force=force)
+
+
+def _login_exness(force=False):
     global token_cache, token_expiry
 
     if token_cache and not force and time.time() < token_expiry:
@@ -694,7 +683,7 @@ def login_exness(force=False):
             token_expiry = 0
             return None
     except Exception as e:
-        print("Erro conexão:", e)
+        print("Erro conexão:", type(e).__name__)
         token_cache = None
         token_expiry = 0
         return None
@@ -746,39 +735,8 @@ def _chamar_api_rewards(token, limit=5, offset=0, extra_params=None):
 
 
 def verificar_afiliado(email):
-    global token_cache, token_expiry
-
-    token = login_exness()
-    if not token:
-        return None
-
-    try:
-        response = _chamar_api_afiliado(email, token)
-
-        # Se mesmo assim vier 401, forca renovacao e tenta mais uma vez
-        if response.status_code == 401:
-            print("Token expirado na chamada, renovando...")
-            token_cache = None
-            token_expiry = 0
-            token = login_exness(force=True)
-            if not token:
-                return None
-            response = _chamar_api_afiliado(email, token)
-
-        if response.status_code != 200:
-            print("Erro verificação:", resumo_erro_response(response))
-            return None
-
-        data = response.json()
-        print("Afiliação verificada:", resumo_dados_afiliacao(data))
-        if not afiliacao_confirmada(data):
-            return None
-
-        return data
-
-    except Exception as e:
-        print("Erro ao verificar afiliado:", e)
-        return None
+    status, data = verificar_status_afiliacao(email)
+    return data if status == "vinculado" else None
 
 
 def verificar_status_afiliacao(email):
@@ -793,9 +751,7 @@ def verificar_status_afiliacao(email):
 
         if response.status_code == 401:
             print("Token expirado na verificação de status, renovando...")
-            token_cache = None
-            token_expiry = 0
-            token = login_exness(force=True)
+            token = login_exness(force=True, invalid_token=token)
             if not token:
                 return "erro", None
             response = _chamar_api_afiliado(email, token)
@@ -805,14 +761,12 @@ def verificar_status_afiliacao(email):
             return "erro", None
 
         data = response.json()
-        print("Status afiliação:", resumo_dados_afiliacao(data))
-        if afiliacao_confirmada(data):
-            return "vinculado", data
-
-        return "nao_vinculado", data
+        status = affiliation_status(data)
+        print("Consulta de vínculo concluída:", status)
+        return status, data if isinstance(data, dict) else None
 
     except Exception as e:
-        print("Erro ao verificar status de afiliado:", e)
+        print("Erro ao verificar status de afiliado:", type(e).__name__)
         return "erro", None
 
 
@@ -832,9 +786,7 @@ def buscar_relatorio_cliente(client_uid):
 
             if response.status_code == 401:
                 print("Token expirado no relatório, renovando...")
-                token_cache = None
-                token_expiry = 0
-                token = login_exness(force=True)
+                token = login_exness(force=True, invalid_token=token)
                 if not token:
                     return None
                 response = _chamar_api_relatorio_clientes(token, limit=limit, offset=offset)
@@ -884,9 +836,7 @@ def buscar_relatorios_clientes_por_uid(client_uids):
 
             if response.status_code == 401:
                 print("Token expirado no relatório geral, renovando...")
-                token_cache = None
-                token_expiry = 0
-                token = login_exness(force=True)
+                token = login_exness(force=True, invalid_token=token)
                 if not token:
                     return relatorios, "erro_login"
                 response = _chamar_api_relatorio_clientes(token, limit=limit, offset=offset)
@@ -942,9 +892,7 @@ def buscar_financeiro_parceiro():
 
         if 401 in (wallet_total.status_code, wallet_accounts.status_code, rewards.status_code):
             print("Token expirado no financeiro do parceiro, renovando...")
-            token_cache = None
-            token_expiry = 0
-            token = login_exness(force=True)
+            token = login_exness(force=True, invalid_token=token)
             if not token:
                 return None, "erro_login"
             wallet_total = _chamar_api_wallet_total(token)
@@ -997,9 +945,7 @@ def buscar_rewards(extra_params=None, limit=100, max_pages=10):
 
             if response.status_code == 401:
                 print("Token expirado no relatório de recompensas, renovando...")
-                token_cache = None
-                token_expiry = 0
-                token = login_exness(force=True)
+                token = login_exness(force=True, invalid_token=token)
                 if not token:
                     return dados, totals, "erro_login"
                 response = _chamar_api_rewards(token, limit=limit, offset=offset, extra_params=extra_params)
@@ -1142,9 +1088,8 @@ def teclado_menu_usuario():
 
 def teclado_cta_exness():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("🚀 Criar minha conta Exness", url=EXNESS_SIGNUP_URL)],
-        [InlineKeyboardButton("✅ Já criei, quero liberar acesso", callback_data="ja_criei_conta")],
-        [InlineKeyboardButton("🔁 Já tenho conta Exness", callback_data="ja_tenho_conta")],
+        [InlineKeyboardButton("▶️ Retomar meu cadastro", callback_data="menu_vip")],
+        [InlineKeyboardButton("💬 Preciso de ajuda", callback_data="falar_suporte")],
     ])
 
 
@@ -1219,14 +1164,26 @@ def nome_usuario_telegram(user):
     return nome
 
 
+async def enviar_telegram(call, **kwargs):
+    # Somente uma recusa explicita por limite permite repetir com seguranca.
+    # Timeouts ficam para revisao, pois o Telegram pode ter aceitado o envio.
+    for attempt in range(3):
+        try:
+            return await call(**kwargs)
+        except RetryAfter as exc:
+            if attempt == 2:
+                raise
+            await asyncio.sleep(float(exc.retry_after) + 0.1)
+
+
 async def enviar_conteudo(bot, chat_id, conteudo, reply_markup=None):
     if conteudo["tipo"] == "foto":
         caption = conteudo.get("caption") or None
         if caption and len(caption) > 1024:
-            await bot.send_photo(chat_id=chat_id, photo=conteudo["file_id"], reply_markup=reply_markup)
-            await bot.send_message(chat_id=chat_id, text=caption)
+            await enviar_telegram(bot.send_photo, chat_id=chat_id, photo=conteudo["file_id"], reply_markup=reply_markup)
+            await enviar_telegram(bot.send_message, chat_id=chat_id, text=caption)
         else:
-            await bot.send_photo(
+            await enviar_telegram(bot.send_photo,
                 chat_id=chat_id,
                 photo=conteudo["file_id"],
                 caption=caption,
@@ -1234,7 +1191,7 @@ async def enviar_conteudo(bot, chat_id, conteudo, reply_markup=None):
             )
         return
 
-    await bot.send_message(
+    await enviar_telegram(bot.send_message,
         chat_id=chat_id,
         text=conteudo["texto"],
         reply_markup=reply_markup
@@ -1291,7 +1248,7 @@ async def avisar_admins_mensagem_usuario(context: ContextTypes.DEFAULT_TYPE, use
 
 async def responder_aviso_atendimento(update: Update, incluir_orientacao_email=False):
     user_id = update.effective_user.id
-    if not deve_enviar_aviso_atendimento(user_id):
+    if not await asyncio.to_thread(deve_enviar_aviso_atendimento, user_id):
         return
 
     texto = "Recebi sua mensagem. Vou te responder por aqui."
@@ -1302,21 +1259,13 @@ async def responder_aviso_atendimento(update: Update, incluir_orientacao_email=F
         )
 
     await update.message.reply_text(texto)
-    registrar_aviso_atendimento(user_id)
+    await asyncio.to_thread(registrar_aviso_atendimento, user_id)
 
 
-async def enviar_convite_canal(message, bot, texto_inicial="✅ Acesso aprovado!"):
-    link = await bot.create_chat_invite_link(
-        chat_id=CANAL_ID,
-        member_limit=1
-    )
-
-    await message.reply_text(
-        f"{texto_inicial}\n\n"
-        "Seu convite exclusivo foi gerado. Entre agora no canal pelo botão abaixo.\n\n"
-        "Importante: este link é individual e funciona apenas uma vez.",
-        reply_markup=teclado_entrar_canal(link.invite_link)
-    )
+async def enviar_convite_canal(message, bot, texto_inicial="✅ Acesso aprovado!", telegram_id=None):
+    if telegram_id is None:
+        raise ValueError("Informe o Telegram aprovado para gerar o convite.")
+    await vip.send_invite(message, bot, telegram_id, texto_inicial)
 
 
 def admin_autorizado(update: Update) -> bool:
@@ -1328,23 +1277,13 @@ async def exigir_admin(update: Update) -> bool:
         return True
 
     await update.message.reply_text(
-        "Acesso restrito.\n\n"
-        f"Seu Telegram ID é: {update.effective_user.id}\n"
-        "Adicione esse ID no .env em TELEGRAM_ADMIN_IDS."
+        "Este comando é exclusivo da administração. Use /start para acessar o VIP ou /suporte para pedir ajuda."
     )
     return False
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    registrar_lead_inicio(update.effective_user, source_from_args(context.args))
-
-    await update.message.reply_text(
-        "👋 Seja bem-vindo!\n\n"
-        "Use este menu sempre que precisar retomar seu acesso ao canal de *operações ao vivo de Forex*.\n\n"
-        "Escolha uma opção abaixo:",
-        parse_mode="Markdown",
-        reply_markup=teclado_menu_usuario()
-    )
+    await vip.menu(update, context)
 
 
 async def journey_pause_incoming(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1353,12 +1292,23 @@ async def journey_pause_incoming(update: Update, context: ContextTypes.DEFAULT_T
         return
     if update.effective_user.id in ADMIN_IDS:
         return
-    # These are the explicit customer consent actions; all other replies pause.
+    # Consentimento explicito e progresso no cadastro preservam a inscricao.
+    # Atendimento, duvidas e comandos de pausa/saida interrompem as orientacoes.
     text = update.message.text if update.message else ''
     if text and text.split() and text.split()[0].split('@')[0].lower() == '/orientacoes':
         return
     if update.callback_query and update.callback_query.data == 'journey_optin':
         return
+    progress = is_progress_action(text, update.callback_query.data if update.callback_query else None)
+    if progress and not normalize_email(text):
+        return
+    if normalize_email(text, allow_sentence=True):
+        try:
+            current = await asyncio.to_thread(vip_store.state, update.effective_user.id)
+            if current['mode'] == 'email' or (progress and current['mode'] != 'support'):
+                return
+        except Exception:
+            pass  # Em caso de duvida, preservar a regra conservadora de pausa.
     try:
         await asyncio.to_thread(bot_journeys.pause_on_reply, update.effective_user.id)
     except Exception:
@@ -1380,10 +1330,16 @@ async def orientacoes(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await message.reply_text(
         'Você pediu para receber orientações opcionais por aqui, no máximo uma por dia.\n\n'
-        'Elas pausam quando você responde. Para retomar, use /orientacoes. '
+        'Elas pausam quando você pede atendimento ou envia uma dúvida. Para pausar, use /pausar_orientacoes. '
+        'Para retomar, use /orientacoes. '
         'Para sair a qualquer momento, use /parar_orientacoes.\n\n'
         'Use /suporte se precisar conversar com o atendimento.'
     )
+
+
+async def pausar_orientacoes(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await asyncio.to_thread(bot_journeys.pause_on_reply, update.effective_user.id)
+    await update.effective_message.reply_text('Orientações pausadas. Para retomar, use /orientacoes; para cancelar, use /parar_orientacoes.')
 
 
 async def parar_orientacoes(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1426,81 +1382,19 @@ async def parar_integracoes(app):
 
 
 async def ja_criei_conta(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    registrar_lead_ja_criei(query.from_user)
-
-    await query.message.reply_text(
-        "Perfeito. Agora envie aqui apenas o e-mail cadastrado na sua conta Exness.\n\n"
-        "Exemplo: seuemail@gmail.com"
-    )
+    await vip.ask_email(update, context)
 
 
 async def ja_tenho_conta(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    registrar_lead_ja_criei(query.from_user)
-
-    await query.message.reply_text(
-        "Você já tem conta na Exness? Sem problema.\n\n"
-        "Você pode solicitar a troca de parceiro direto pela sua conta.\n\n"
-        "Passo a passo:\n"
-        "1. Entre na sua conta da Exness.\n"
-        "2. Clique em Suporte.\n"
-        "3. Escreva: Trocar parceiro.\n"
-        "4. Preencha o formulário que vai aparecer.\n"
-        f"5. Cole este link: {EXNESS_SIGNUP_URL}\n\n"
-        "A troca pode levar cerca de 3 dias para ser concluída.\n\n"
-        "Quando a Exness avisar que a troca foi realizada, volte aqui e envie novamente o e-mail cadastrado na sua conta.\n\n"
-        "Assim que o vínculo aparecer para mim, o bot libera seu acesso automaticamente.",
-        reply_markup=teclado_mudar_parceiro()
-    )
+    await vip.ask_email(update, context)
 
 
 async def receber_convite_canal_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    registrar_lead_inicio(query.from_user)
-
-    if usuario_aprovado(query.from_user.id):
-        try:
-            await enviar_convite_canal(
-                query.message,
-                context.bot,
-                "✅ Você já tem acesso liberado."
-            )
-        except Exception as e:
-            await query.message.reply_text(f"Você já está aprovado, mas não consegui gerar o convite:\n{e}")
-        return
-
-    await query.message.reply_text(
-        "Ainda não encontrei sua aprovação.\n\n"
-        "Para liberar automaticamente, envie aqui apenas o e-mail cadastrado na sua conta Exness.\n\n"
-        "Exemplo: seuemail@gmail.com",
-        reply_markup=teclado_menu_usuario()
-    )
+    await vip.invite_callback(update, context)
 
 
 async def convite_canal(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    registrar_lead_inicio(update.effective_user)
-
-    if usuario_aprovado(update.effective_user.id):
-        try:
-            await enviar_convite_canal(
-                update.message,
-                context.bot,
-                "✅ Você já tem acesso liberado."
-            )
-        except Exception as e:
-            await update.message.reply_text(f"Você já está aprovado, mas não consegui gerar o convite:\n{e}")
-        return
-
-    await update.message.reply_text(
-        "Ainda não encontrei sua aprovação.\n\n"
-        "Para liberar automaticamente, envie aqui apenas o e-mail cadastrado na sua conta Exness.\n\n"
-        "Exemplo: seuemail@gmail.com",
-        reply_markup=teclado_menu_usuario()
-    )
+    await vip.invite_callback(update, context)
 
 
 def support_topic_keyboard():
@@ -1530,6 +1424,7 @@ async def support_topic_callback(update: Update, context: ContextTypes.DEFAULT_T
         return
     if result.get("duplicate"):
         return
+    await asyncio.to_thread(vip_store.set_mode, query.from_user.id, 'support')
     await query.message.reply_text(
         "Assunto registrado: " + support_topics()[result["topic"]] + ".\n\n"
         "Pode mandar sua dúvida nesta conversa. A equipe responderá por aqui."
@@ -1541,8 +1436,14 @@ async def falar_suporte_callback(update: Update, context: ContextTypes.DEFAULT_T
     await query.answer()
     if not query.message or query.message.chat.type != "private":
         return
-    registrar_lead_inicio(query.from_user)
-    await asyncio.to_thread(safe_support_incoming, query.from_user, None, "event", "Solicitou atendimento pelo bot")
+    await asyncio.to_thread(registrar_lead_inicio, query.from_user)
+    await asyncio.to_thread(vip_store.set_mode, query.from_user.id, 'support')
+    current = await asyncio.to_thread(vip_store.state, query.from_user.id)
+    description = "Solicitou atendimento pelo bot. Última consulta: " + str(current.get('validation_status') or 'não realizada')
+    if current.get('ultimo_email'):
+        description += ". E-mail informado: " + current['ultimo_email']
+    await asyncio.to_thread(safe_support_incoming, query.from_user, None, "event", description)
+    await vip.record(query.from_user.id, 'suporte_aberto', str(update.update_id))
     await query.message.reply_text(
         "Qual é o assunto do atendimento? Escolha abaixo ou escreva sua dúvida diretamente nesta conversa.",
         reply_markup=support_topic_keyboard()
@@ -1552,8 +1453,14 @@ async def falar_suporte_callback(update: Update, context: ContextTypes.DEFAULT_T
 async def suporte(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.message or update.effective_chat.type != "private":
         return
-    registrar_lead_inicio(update.effective_user)
-    await asyncio.to_thread(safe_support_incoming, update.effective_user, update.message.message_id, "event", "Solicitou atendimento pelo bot")
+    await asyncio.to_thread(registrar_lead_inicio, update.effective_user)
+    await asyncio.to_thread(vip_store.set_mode, update.effective_user.id, 'support')
+    current = await asyncio.to_thread(vip_store.state, update.effective_user.id)
+    description = "Solicitou atendimento pelo bot. Última consulta: " + str(current.get('validation_status') or 'não realizada')
+    if current.get('ultimo_email'):
+        description += ". E-mail informado: " + current['ultimo_email']
+    await asyncio.to_thread(safe_support_incoming, update.effective_user, update.message.message_id, "event", description)
+    await vip.record(update.effective_user.id, 'suporte_aberto', str(update.update_id))
     await update.message.reply_text(
         "Qual é o assunto do atendimento? Escolha abaixo ou escreva sua dúvida diretamente nesta conversa.",
         reply_markup=support_topic_keyboard()
@@ -1570,6 +1477,8 @@ async def admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text(
         "Painel admin\n\n"
+        "/funil [dias] - etapas e resultados por origem\n"
+        "/origens [campanha] - links para identificar novos leads\n\n"
         "Leads e mensagens:\n"
         "/leads_pendentes - conta quem começou e ainda não finalizou\n"
         "/reativar_pendentes mensagem - chama leads pendentes com botão de cadastro/convite\n"
@@ -1606,7 +1515,7 @@ async def resumo(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await exigir_admin(update):
         return
 
-    stats = estatisticas_usuarios()
+    stats = await asyncio.to_thread(estatisticas_usuarios)
     total = stats["total"] or 0
     com_client_uid = stats["com_client_uid"] or 0
 
@@ -1632,7 +1541,7 @@ async def usuario(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     valor = context.args[0].strip().lower()
-    user = buscar_usuario_aprovado(valor)
+    user = await asyncio.to_thread(buscar_usuario_aprovado, valor)
     if not user:
         await update.message.reply_text("Usuário não encontrado no banco.")
         return
@@ -1646,7 +1555,7 @@ async def usuario(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     if user["client_uid"]:
-        relatorio = buscar_relatorio_cliente(user["client_uid"])
+        relatorio = await asyncio.to_thread(buscar_relatorio_cliente, user["client_uid"])
         if relatorio:
             saldo = BALANCE_RANGES.get(relatorio.get("client_balance"), "indisponível")
             deposito = "sim" if relatorio.get("ftd_received") else "não"
@@ -1671,77 +1580,41 @@ async def usuario(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def liberar(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await exigir_admin(update):
         return
-
-    if len(context.args) < 2:
-        await update.message.reply_text(
-            "Use assim:\n/liberar 123456789 email@exemplo.com\n\n"
-            "Opcional:\n/liberar 123456789 email@exemplo.com client_uid"
-        )
+    if len(context.args) < 2 or not context.args[0].isdigit() or not normalize_email(context.args[1]):
+        await update.message.reply_text("Use /liberar TELEGRAM_ID email@exemplo.com [client_uid].")
         return
-
-    telegram_id_texto = context.args[0].strip()
-    email = context.args[1].strip().lower()
-    client_uid = context.args[2].strip() if len(context.args) >= 3 else None
-
-    if not telegram_id_texto.isdigit():
-        await update.message.reply_text("Telegram ID inválido. Use apenas números.")
-        return
-
-    if not EMAIL_REGEX.match(email):
-        await update.message.reply_text("E-mail inválido.")
-        return
-
-    telegram_id = int(telegram_id_texto)
-
+    telegram_id = int(context.args[0])
+    email = normalize_email(context.args[1])
+    uid = context.args[2].strip() if len(context.args) > 2 else None
     try:
-        link = await context.bot.create_chat_invite_link(
-            chat_id=CANAL_ID,
-            member_limit=1
-        )
-    except Exception as e:
-        await update.message.reply_text(f"Não consegui gerar o convite do canal:\n{e}")
+        await asyncio.to_thread(aprovar_usuario, telegram_id, email, uid)
+    except vip_store.AccountAlreadyLinked as exc:
+        await update.message.reply_text(str(exc))
         return
-
-    await asyncio.to_thread(aprovar_usuario, telegram_id, email, client_uid)
-
-    mensagem_cliente = (
-        "✅ Acesso aprovado!\n\n"
-        "Seu convite exclusivo foi gerado. Entre agora no canal pelo botão abaixo.\n\n"
-        "Importante: este link é individual e funciona apenas uma vez."
-    )
-
+    await vip.record(telegram_id, 'aprovado_manual', str(update.update_id))
     try:
-        await context.bot.send_message(
-            chat_id=telegram_id,
-            text=mensagem_cliente,
-            reply_markup=teclado_entrar_canal(link.invite_link)
-        )
-        await update.message.reply_text(
-            "Usuário liberado no banco e convite enviado no privado.\n\n"
-            f"Telegram ID: {telegram_id}\n"
-            f"E-mail: {email}"
-        )
-    except Exception as e:
-        await update.message.reply_text(
-            "Usuário liberado no banco, mas não consegui enviar mensagem no privado.\n"
-            "Encaminhe este convite manualmente:\n\n"
-            f"{link.invite_link}\n\n"
-            f"Erro ao enviar: {e}"
-        )
+        link = await vip.generate_invite(context.bot, telegram_id)
+        await context.bot.send_message(chat_id=telegram_id,
+            text="✅ Acesso aprovado! Toque abaixo e solicite sua entrada no VIP. O bot confirma o Telegram aprovado. O convite vale por 24 horas.",
+            reply_markup=teclado_entrar_canal(link))
+        await vip.record(telegram_id, 'convite_entregue')
+        await update.message.reply_text(f"Usuário {telegram_id} aprovado e convite enviado.")
+    except TelegramError:
+        await update.message.reply_text(f"Usuário {telegram_id} aprovado. O convite não foi entregue; peça que ele use /convite no privado do bot.")
 
 
 async def depositos(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await exigir_admin(update):
         return
 
-    usuarios = listar_client_uids()
+    usuarios = await asyncio.to_thread(listar_client_uids)
     if not usuarios:
         await update.message.reply_text("Nenhum usuário com client_uid salvo ainda.")
         return
 
     await update.message.reply_text("Consultando relatório de clientes na Exness. Pode levar alguns segundos...")
 
-    relatorios, erro = buscar_relatorios_clientes_por_uid([user["client_uid"] for user in usuarios])
+    relatorios, erro = await asyncio.to_thread(buscar_relatorios_clientes_por_uid, [user["client_uid"] for user in usuarios])
 
     com_deposito = sum(1 for relatorio in relatorios.values() if relatorio.get("ftd_received"))
     sem_deposito = sum(1 for relatorio in relatorios.values() if not relatorio.get("ftd_received"))
@@ -1766,14 +1639,14 @@ async def saldos(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await exigir_admin(update):
         return
 
-    usuarios = listar_client_uids()
+    usuarios = await asyncio.to_thread(listar_client_uids)
     if not usuarios:
         await update.message.reply_text("Nenhum usuário com client_uid salvo ainda.")
         return
 
     await update.message.reply_text("Consultando faixas de saldo dos clientes na Exness...")
 
-    relatorios, erro = buscar_relatorios_clientes_por_uid([user["client_uid"] for user in usuarios])
+    relatorios, erro = await asyncio.to_thread(buscar_relatorios_clientes_por_uid, [user["client_uid"] for user in usuarios])
     encontrados = list(relatorios.values())
     sem_relatorio = len(usuarios) - len(encontrados)
 
@@ -1804,7 +1677,7 @@ async def verificar_parceiros(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not await exigir_admin(update):
         return
 
-    usuarios = listar_usuarios_aprovados()
+    usuarios = await asyncio.to_thread(listar_usuarios_aprovados)
     if not usuarios:
         await update.message.reply_text("Nenhum usuário aprovado encontrado no banco.")
         return
@@ -1823,7 +1696,7 @@ async def verificar_parceiros(update: Update, context: ContextTypes.DEFAULT_TYPE
     erros = []
 
     for usuario in usuarios:
-        status, dados = verificar_status_afiliacao(usuario["email"])
+        status, dados = await asyncio.to_thread(verificar_status_afiliacao, usuario["email"])
 
         if status == "vinculado":
             vinculados += 1
@@ -1876,7 +1749,7 @@ async def financeiro(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text("Consultando financeiro da sua conta de parceiro...")
 
-    dados, erro = buscar_financeiro_parceiro()
+    dados, erro = await asyncio.to_thread(buscar_financeiro_parceiro)
     if erro:
         await update.message.reply_text(f"Não consegui buscar o financeiro da conta.\n\nErro:\n{erro}")
         return
@@ -1933,8 +1806,8 @@ async def leads_pendentes(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not await exigir_admin(update):
         return
 
-    leads = listar_leads_pendentes()
-    bloqueados = contar_leads_bloqueados()
+    leads = await asyncio.to_thread(listar_leads_pendentes)
+    bloqueados = await asyncio.to_thread(contar_leads_bloqueados)
     nao_aprovados = sum(1 for lead in leads if not lead["aprovado"])
     aprovados_sem_entrada = sum(
         1
@@ -1969,7 +1842,7 @@ async def reativar_pendentes(update: Update, context: ContextTypes.DEFAULT_TYPE)
         return
 
     mensagem = texto_depois_do_comando(update)
-    leads = listar_leads_pendentes()
+    leads = await asyncio.to_thread(listar_leads_pendentes)
 
     if not mensagem:
         await update.message.reply_text(
@@ -1995,33 +1868,32 @@ async def reativar_pendentes(update: Update, context: ContextTypes.DEFAULT_TYPE)
         texto = mensagem
 
         if lead["aprovado"]:
+            texto = f"{mensagem}\n\nSeu acesso já está aprovado. Receba seu convite abaixo."
+            reply_markup = InlineKeyboardMarkup([[InlineKeyboardButton("🔗 Receber convite do VIP", callback_data="receber_convite_canal")]])
             try:
-                link = await context.bot.create_chat_invite_link(
-                    chat_id=CANAL_ID,
-                    member_limit=1
-                )
-                reply_markup = teclado_entrar_canal(link.invite_link)
+                link = await vip.generate_invite(context.bot, telegram_id)
+                reply_markup = teclado_entrar_canal(link)
                 texto = (
                     f"{mensagem}\n\n"
                     "Seu acesso já está aprovado. Entre no canal pelo botão abaixo."
                 )
                 aprovados_com_convite += 1
-            except TelegramError as e:
-                print(f"Erro ao gerar convite para {telegram_id}: {e}")
+            except Exception:
+                print('Convite de reativação indisponível; botão de recuperação mantido.')
 
         try:
-            await context.bot.send_message(
+            await enviar_telegram(context.bot.send_message,
                 chat_id=telegram_id,
                 text=texto,
                 reply_markup=reply_markup
             )
-            registrar_lead_reativado(telegram_id)
+            await asyncio.to_thread(registrar_lead_reativado, telegram_id)
             enviados += 1
             await asyncio.sleep(0.05)
         except TelegramError as e:
             print(f"Erro ao enviar reativação para {telegram_id}: {e}")
             if erro_bot_bloqueado(e):
-                registrar_bot_bloqueado(telegram_id)
+                await asyncio.to_thread(registrar_bot_bloqueado, telegram_id)
             falhas += 1
 
     await update.message.reply_text(
@@ -2050,7 +1922,7 @@ async def mensagem_leads(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def criar_previa_mensagem_leads(update: Update, context: ContextTypes.DEFAULT_TYPE, conteudo):
-    leads = listar_todos_leads()
+    leads = await asyncio.to_thread(listar_todos_leads)
 
     if not leads:
         await update.message.reply_text("Nenhum lead encontrado no banco.")
@@ -2076,8 +1948,8 @@ async def confirmar_mensagem_leads(update: Update, context: ContextTypes.DEFAULT
 
     admin_id = update.effective_user.id
     chave = f"mensagem_leads_pendente:{admin_id}"
-    conteudo = context.application.bot_data.get(chave)
-    leads = listar_todos_leads()
+    conteudo = context.application.bot_data.pop(chave, None)
+    leads = await asyncio.to_thread(listar_todos_leads)
 
     if not conteudo:
         await update.message.reply_text(
@@ -2101,16 +1973,14 @@ async def confirmar_mensagem_leads(update: Update, context: ContextTypes.DEFAULT
         telegram_id = lead["telegram_id"]
         try:
             await enviar_conteudo(context.bot, telegram_id, conteudo)
-            registrar_lead_reativado(telegram_id)
+            await asyncio.to_thread(registrar_lead_reativado, telegram_id)
             enviados += 1
             await asyncio.sleep(0.05)
         except TelegramError as e:
             print(f"Erro ao enviar mensagem para {telegram_id}: {e}")
             if erro_bot_bloqueado(e):
-                registrar_bot_bloqueado(telegram_id)
+                await asyncio.to_thread(registrar_bot_bloqueado, telegram_id)
             falhas += 1
-
-    context.application.bot_data.pop(chave, None)
 
     await update.message.reply_text(
         "Envio para leads concluído:\n\n"
@@ -2160,7 +2030,7 @@ async def criar_previa_mensagem_sem_deposito(update: Update, context: ContextTyp
 
     await update.message.reply_text("Consultando usuários sem primeiro depósito na Exness...")
 
-    usuarios, total, encontrados, erro = buscar_usuarios_sem_primeiro_deposito()
+    usuarios, total, encontrados, erro = await asyncio.to_thread(buscar_usuarios_sem_primeiro_deposito)
 
     if not usuarios:
         texto = (
@@ -2208,7 +2078,7 @@ async def confirmar_mensagem_sem_deposito(update: Update, context: ContextTypes.
 
     admin_id = update.effective_user.id
     chave = f"mensagem_sem_deposito_pendente:{admin_id}"
-    pendente = context.application.bot_data.get(chave)
+    pendente = context.application.bot_data.pop(chave, None)
 
     if not pendente:
         await update.message.reply_text(
@@ -2235,16 +2105,14 @@ async def confirmar_mensagem_sem_deposito(update: Update, context: ContextTypes.
         telegram_id = usuario["telegram_id"]
         try:
             await enviar_conteudo(context.bot, telegram_id, conteudo)
-            registrar_lead_reativado(telegram_id)
+            await asyncio.to_thread(registrar_lead_reativado, telegram_id)
             enviados += 1
             await asyncio.sleep(0.05)
         except TelegramError as e:
             print(f"Erro ao enviar mensagem sem depósito para {telegram_id}: {e}")
             if erro_bot_bloqueado(e):
-                registrar_bot_bloqueado(telegram_id)
+                await asyncio.to_thread(registrar_bot_bloqueado, telegram_id)
             falhas += 1
-
-    context.application.bot_data.pop(chave, None)
 
     await update.message.reply_text(
         "Envio para usuários sem depósito concluído:\n\n"
@@ -2322,11 +2190,11 @@ async def enviar_mensagem_lead_individual(update: Update, context: ContextTypes.
     try:
         await enviar_conteudo(context.bot, telegram_id, conteudo)
         await asyncio.to_thread(safe_support_outgoing, telegram_id, conteudo)
-        registrar_lead_reativado(telegram_id)
+        await asyncio.to_thread(registrar_lead_reativado, telegram_id)
         await update.message.reply_text(f"Mensagem enviada para {telegram_id}.")
     except TelegramError as e:
         if erro_bot_bloqueado(e):
-            registrar_bot_bloqueado(telegram_id)
+            await asyncio.to_thread(registrar_bot_bloqueado, telegram_id)
         await update.message.reply_text(
             "Não consegui enviar a mensagem.\n\n"
             f"Telegram ID: {telegram_id}\n"
@@ -2378,11 +2246,11 @@ async def enviar_resposta_usuario(update: Update, context: ContextTypes.DEFAULT_
     try:
         await enviar_conteudo(context.bot, telegram_id, conteudo)
         await asyncio.to_thread(safe_support_outgoing, telegram_id, conteudo)
-        registrar_lead_reativado(telegram_id)
+        await asyncio.to_thread(registrar_lead_reativado, telegram_id)
         await update.message.reply_text(f"Resposta enviada para {telegram_id}.")
     except TelegramError as e:
         if erro_bot_bloqueado(e):
-            registrar_bot_bloqueado(telegram_id)
+            await asyncio.to_thread(registrar_bot_bloqueado, telegram_id)
         await update.message.reply_text(
             "Não consegui enviar a resposta.\n\n"
             f"Telegram ID: {telegram_id}\n"
@@ -2400,7 +2268,7 @@ async def top_clientes(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text("Montando ranking de clientes por recompensa...")
 
-    clientes, totals, erro = buscar_top_clientes(limit=limite)
+    clientes, totals, erro = await asyncio.to_thread(buscar_top_clientes, limit=limite)
     if erro:
         await update.message.reply_text(f"Não consegui buscar o ranking.\n\nErro:\n{erro}")
         return
@@ -2409,7 +2277,7 @@ async def top_clientes(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("Nenhuma recompensa encontrada para montar o ranking.")
         return
 
-    usuarios_por_uid = mapear_usuarios_por_client_uid([cliente["client_uid"] for cliente in clientes])
+    usuarios_por_uid = await asyncio.to_thread(mapear_usuarios_por_client_uid, [cliente["client_uid"] for cliente in clientes])
 
     linhas = [
         f"Top {len(clientes)} clientes por recompensa:\n",
@@ -2451,7 +2319,7 @@ async def recompensas_hoje(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_text("Consultando recompensas de hoje...")
 
-    rewards, totals, erro = buscar_recompensas_hoje()
+    rewards, totals, erro = await asyncio.to_thread(buscar_recompensas_hoje)
     if erro:
         await update.message.reply_text(f"Não consegui buscar as recompensas de hoje.\n\nErro:\n{erro}")
         return
@@ -2500,16 +2368,14 @@ async def acompanhar_entrada_canal(update: Update, context: ContextTypes.DEFAULT
     if user.is_bot:
         return
 
-    status_anterior = evento.old_chat_member.status
-    status_novo = evento.new_chat_member.status
-
-    status_dentro = {"member", "administrator", "creator"}
-    status_fora = {"left", "kicked"}
-
-    if status_novo in status_dentro and status_anterior not in status_dentro:
-        registrar_lead_entrou_canal(user)
-    elif status_novo in status_fora and status_anterior in status_dentro:
-        registrar_lead_saiu_canal(user)
+    before = member_is_present(evento.old_chat_member)
+    after = member_is_present(evento.new_chat_member)
+    if after and not before:
+        await asyncio.to_thread(registrar_lead_entrou_canal, user)
+        await vip.record(user.id, 'entrada_confirmada', str(update.update_id))
+    elif before and not after:
+        await asyncio.to_thread(registrar_lead_saiu_canal, user)
+        await vip.record(user.id, 'saida_confirmada', str(update.update_id))
 
 
 async def processar_texto(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2574,71 +2440,107 @@ async def processar_texto(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def receber_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user_id = update.message.from_user.id
-    email = update.message.text.strip().lower()
-
-    if usuario_aprovado(user_id):
-        if not EMAIL_REGEX.match(email):
-            await avisar_admins_mensagem_usuario(context, update.effective_user, conteudo_da_mensagem(update), message_id=update.message.message_id, private_chat=update.effective_chat.type == "private")
-            await responder_aviso_atendimento(update)
-            return
-
-        try:
-            await enviar_convite_canal(
-                update.message,
-                context.bot,
-                "✅ Você já tem acesso liberado."
-            )
-        except Exception as e:
-            await update.message.reply_text(f"Você já está aprovado, mas não consegui gerar o convite:\n{e}")
-        return
-
-    if not EMAIL_REGEX.match(email):
-        await avisar_admins_mensagem_usuario(context, update.effective_user, conteudo_da_mensagem(update), message_id=update.message.message_id, private_chat=update.effective_chat.type == "private")
-        await responder_aviso_atendimento(update, incluir_orientacao_email=True)
-        return
-
-    registrar_lead_email_enviado(update.effective_user, email)
-
-    await update.message.reply_text("🔎 Verificando sua conta...")
-
-    dados_afiliado = verificar_afiliado(email)
-
-    if dados_afiliado:
-        await asyncio.to_thread(aprovar_usuario, user_id, email, dados_afiliado.get("client_uid"))
-
-        try:
-            await enviar_convite_canal(update.message, context.bot)
-        except Exception as e:
-            await update.message.reply_text(f"Acesso aprovado, mas não consegui gerar o convite:\n{e}")
-
-    else:
-        await update.message.reply_text(
-            "Ainda não encontrei esse e-mail vinculado ao nosso parceiro.\n\n"
-            "Isso normalmente acontece quando:\n"
-            "1. A conta foi criada por outro link.\n"
-            "2. O e-mail digitado está diferente.\n"
-            "3. A Exness ainda não atualizou o vínculo.\n\n"
-            "Para garantir o acesso, crie uma nova conta pelo botão abaixo e depois envie o novo e-mail.",
-            reply_markup=teclado_criar_conta()
-        )
+    await vip.receive(update, context)
 
 
 # ---------------- MAIN ----------------
 def garantir_instancia_unica():
     global lock_file
-
     lock_path = "/tmp/bot_felipe_exness.lock"
-    lock_file = open(lock_path, "w")
-
+    lock_file = open(lock_path, "a+")
     try:
         fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         print("ERRO: o bot ja esta rodando nesta maquina. Encerre a outra instancia antes de iniciar outra.")
         sys.exit(1)
-
+    lock_file.seek(0)
+    lock_file.truncate()
     lock_file.write(str(os.getpid()))
     lock_file.flush()
+
+
+async def funil(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await exigir_admin(update):
+        return
+    if context.args and (not context.args[0].isdigit() or not 1 <= int(context.args[0]) <= 365):
+        await update.message.reply_text('Use /funil [dias], de 1 a 365. O padrão é 30 dias.')
+        return
+    days = int(context.args[0]) if context.args else 30
+    data = await asyncio.to_thread(vip_store.funnel, days)
+    counts = data['counts']
+    lines = [f'Cadastro VIP — últimos {days} dias',
+             'Coorte: pessoas que iniciaram no período.',
+             f"Iniciaram: {counts['started'] or 0}", f"Enviaram e-mail: {counts['email'] or 0}",
+             f"Aprovados: {counts['approved'] or 0}", f"Com registro atual de presença: {counts['entered'] or 0}",
+             '\nAprovações manuais e registros antigos podem pular etapas.',
+             f"\nEventos da nova versão registrados desde: {data['since'] or 'nenhum evento ainda'}",
+             'Abaixo: pessoas distintas por origem e ação, observadas no período.']
+    labels = {'menu': 'abriram menu', 'cadastro_orientacao': 'abriram orientações de cadastro',
+              'email_enviado': 'enviaram e-mail', 'vinculo_erro': 'consulta inconclusiva',
+              'vinculo_nao_vinculado': 'sem vínculo confirmado', 'aprovado': 'aprovados automaticamente',
+              'aprovado_manual': 'aprovados manualmente', 'convite_entregue': 'receberam convite',
+              'entrada_confirmada': 'entraram', 'suporte_aberto': 'pediram suporte',
+              'saida_confirmada': 'saíram', 'conta_ja_cadastrada': 'conta já cadastrada'}
+    for row in data['events']:
+        lines.append(f"{row['source']} · {labels.get(row['kind'], row['kind'])}: {row['people']}")
+    text = '\n'.join(lines)
+    while text:
+        if len(text) <= 4000:
+            await update.message.reply_text(text)
+            break
+        split = text.rfind('\n', 0, 4000)
+        await update.message.reply_text(text[:split])
+        text = text[split + 1:]
+
+
+async def origens(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await exigir_admin(update):
+        return
+    sources = context.args or ['instagram', 'youtube', 'tiktok']
+    if len(sources) > 10 or any(not re.fullmatch(r'[A-Za-z0-9_-]{1,60}', value) for value in sources):
+        await update.message.reply_text('Use /origens campanha, com letras, números, _ ou -, até 60 caracteres por origem e até 10 origens.')
+        return
+    username = (await context.bot.get_me()).username
+    lines = ['Compartilhe estes links nas campanhas para identificar novos acessos:']
+    lines.extend(f'{source}: https://t.me/{username}?start=src_{source}' for source in sources)
+    lines.append('\nConsulte os resultados com /funil. A origem só é registrada quando a pessoa inicia o bot pelo link.')
+    await update.message.reply_text('\n\n'.join(lines), disable_web_page_preview=True)
+
+
+def admin_background(callback, campaign=False):
+    async def dispatch(update, context):
+        if not await exigir_admin(update):
+            return
+        jobs = context.application.bot_data.setdefault('admin_jobs', {})
+        key = 'campaign' if campaign else (update.effective_user.id, callback.__name__)
+        if key in jobs:
+            await update.effective_message.reply_text('Essa operação já está em andamento. Aguarde o resultado nesta conversa.')
+            return
+        async def run():
+            try:
+                await callback(update, context)
+            finally:
+                jobs.pop(key, None)
+        jobs[key] = context.application.create_task(run(), update=update)
+    return dispatch
+
+
+def private_callback(callback):
+    async def dispatch(update, context):
+        if not update.effective_chat or update.effective_chat.type != 'private':
+            await update.callback_query.answer('Abra a conversa privada com o bot para continuar.')
+            return
+        await callback(update, context)
+    return dispatch
+
+
+async def erro_global(update, context):
+    print('[bot] Operação interrompida:', type(context.error).__name__)
+    if update and update.effective_chat and update.effective_chat.type == 'private' and update.effective_message:
+        try:
+            await update.effective_message.reply_text('Não consegui concluir essa operação agora. Tente /start para retomar ou /suporte para pedir ajuda.')
+        except TelegramError:
+            pass
 
 
 async def configurar_menu(app):
@@ -2647,12 +2549,15 @@ async def configurar_menu(app):
         BotCommand("convite", "Receber convite do canal"),
         BotCommand("suporte", "Falar com suporte"),
         BotCommand("orientacoes", "Receber orientações opcionais"),
+        BotCommand("pausar_orientacoes", "Pausar orientações opcionais"),
         BotCommand("parar_orientacoes", "Sair das orientações opcionais"),
     ]
     comandos_admin = [
         BotCommand("start", "Iniciar verificação"),
         BotCommand("meu_id", "Mostrar seu Telegram ID"),
         BotCommand("resumo", "Resumo de usuários aprovados"),
+        BotCommand("funil", "Cadastro, aprovação e entrada por origem"),
+        BotCommand("origens", "Links para identificar suas campanhas"),
         BotCommand("usuario", "Consultar usuário por e-mail ou ID"),
         BotCommand("liberar", "Liberar usuário manualmente"),
         BotCommand("depositos", "Contar usuários com depósito"),
@@ -2685,10 +2590,55 @@ async def configurar_menu(app):
         )
 
 
+def build_application():
+    app = ApplicationBuilder().token(TOKEN).post_init(iniciar_integracoes).post_shutdown(parar_integracoes).build()
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE, journey_pause_incoming), group=-2)
+    app.add_handler(CallbackQueryHandler(journey_pause_incoming), group=-2)
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~(filters.TEXT | filters.PHOTO | filters.COMMAND), support_unsupported), group=-1)
+    commands = {
+        'start': start, 'convite': convite_canal, 'suporte': suporte,
+        'orientacoes': orientacoes, 'pausar_orientacoes': pausar_orientacoes,
+        'parar_orientacoes': parar_orientacoes, 'meu_id': meu_id, 'admin': admin,
+        'resumo': resumo, 'liberar': liberar, 'leads_pendentes': leads_pendentes,
+        'mensagem_leads': mensagem_leads, 'cancelar_mensagem_leads': cancelar_mensagem_leads,
+        'cancelar_mensagem_sem_deposito': cancelar_mensagem_sem_deposito,
+        'mensagem_lead': mensagem_lead, 'responder': responder,
+        'funil': funil, 'origens': origens,
+    }
+    reports = {'usuario': usuario, 'depositos': depositos, 'saldos': saldos,
+               'verificar_parceiros': verificar_parceiros, 'financeiro': financeiro,
+               'top_clientes': top_clientes, 'recompensas_hoje': recompensas_hoje,
+               'mensagem_sem_deposito': mensagem_sem_deposito}
+    campaigns = {'reativar_pendentes': reativar_pendentes,
+                 'confirmar_mensagem_leads': confirmar_mensagem_leads,
+                 'confirmar_mensagem_sem_deposito': confirmar_mensagem_sem_deposito}
+    commands.update({name: admin_background(callback) for name, callback in reports.items()})
+    commands.update({name: admin_background(callback, campaign=True) for name, callback in campaigns.items()})
+    for name, callback in commands.items():
+        app.add_handler(CommandHandler(name, callback, filters=filters.ChatType.PRIVATE))
+    callbacks = {
+        'ja_criei_conta': ja_criei_conta, 'ja_tenho_conta': ja_tenho_conta,
+        'receber_convite_canal': receber_convite_canal_callback,
+        'falar_suporte': falar_suporte_callback, 'journey_optin': orientacoes,
+        'menu_vip': vip.menu, 'criar_conta': vip.create_account,
+        'verificar_novamente': vip.retry, 'corrigir_email': vip.ask_email,
+        'confirmar_email': vip.confirm_email, 'ajuda_parceiro': vip.partner_help,
+    }
+    for name, callback in callbacks.items():
+        app.add_handler(CallbackQueryHandler(private_callback(callback), pattern='^' + name + '$'))
+    app.add_handler(CallbackQueryHandler(private_callback(support_topic_callback), pattern='^support_topic:(cadastro|canal|conta|outro)$'))
+    app.add_handler(ChatJoinRequestHandler(vip.join_request))
+    app.add_handler(ChatMemberHandler(acompanhar_entrada_canal, ChatMemberHandler.CHAT_MEMBER))
+    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & (filters.TEXT | filters.PHOTO) & ~filters.COMMAND, processar_texto))
+    app.add_error_handler(erro_global)
+    return app
+
+
 def main():
     global JOURNEYS_READY
     garantir_instancia_unica()
     init_db()
+    vip_store.init_schema()
     try:
         init_support_schema()
     except Exception:
@@ -2698,48 +2648,12 @@ def main():
         JOURNEYS_READY = True
     except Exception:
         print('[orientações] Orientações indisponíveis; bot principal mantido.')
-    app = ApplicationBuilder().token(TOKEN).post_init(iniciar_integracoes).post_shutdown(parar_integracoes).build()
-
-    app.add_handler(MessageHandler(filters.ChatType.PRIVATE, journey_pause_incoming), group=-2)
-    app.add_handler(CallbackQueryHandler(journey_pause_incoming), group=-2)
-    app.add_handler(MessageHandler(filters.ChatType.PRIVATE & ~(filters.TEXT | filters.PHOTO | filters.COMMAND), support_unsupported), group=-1)
-    app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("convite", convite_canal))
-    app.add_handler(CommandHandler("suporte", suporte))
-    app.add_handler(CommandHandler("orientacoes", orientacoes))
-    app.add_handler(CommandHandler("parar_orientacoes", parar_orientacoes))
-    app.add_handler(CommandHandler("meu_id", meu_id))
-    app.add_handler(CommandHandler("admin", admin))
-    app.add_handler(CommandHandler("resumo", resumo))
-    app.add_handler(CommandHandler("usuario", usuario))
-    app.add_handler(CommandHandler("liberar", liberar))
-    app.add_handler(CommandHandler("depositos", depositos))
-    app.add_handler(CommandHandler("saldos", saldos))
-    app.add_handler(CommandHandler("verificar_parceiros", verificar_parceiros))
-    app.add_handler(CommandHandler("financeiro", financeiro))
-    app.add_handler(CommandHandler("top_clientes", top_clientes))
-    app.add_handler(CommandHandler("recompensas_hoje", recompensas_hoje))
-    app.add_handler(CommandHandler("leads_pendentes", leads_pendentes))
-    app.add_handler(CommandHandler("reativar_pendentes", reativar_pendentes))
-    app.add_handler(CommandHandler("mensagem_leads", mensagem_leads))
-    app.add_handler(CommandHandler("confirmar_mensagem_leads", confirmar_mensagem_leads))
-    app.add_handler(CommandHandler("cancelar_mensagem_leads", cancelar_mensagem_leads))
-    app.add_handler(CommandHandler("mensagem_sem_deposito", mensagem_sem_deposito))
-    app.add_handler(CommandHandler("confirmar_mensagem_sem_deposito", confirmar_mensagem_sem_deposito))
-    app.add_handler(CommandHandler("cancelar_mensagem_sem_deposito", cancelar_mensagem_sem_deposito))
-    app.add_handler(CommandHandler("mensagem_lead", mensagem_lead))
-    app.add_handler(CommandHandler("responder", responder))
-    app.add_handler(CallbackQueryHandler(ja_criei_conta, pattern="^ja_criei_conta$"))
-    app.add_handler(CallbackQueryHandler(ja_tenho_conta, pattern="^ja_tenho_conta$"))
-    app.add_handler(CallbackQueryHandler(receber_convite_canal_callback, pattern="^receber_convite_canal$"))
-    app.add_handler(CallbackQueryHandler(support_topic_callback, pattern="^support_topic:(cadastro|canal|conta|outro)$"))
-    app.add_handler(CallbackQueryHandler(falar_suporte_callback, pattern="^falar_suporte$"))
-    app.add_handler(CallbackQueryHandler(orientacoes, pattern="^journey_optin$"))
-    app.add_handler(ChatMemberHandler(acompanhar_entrada_canal, ChatMemberHandler.CHAT_MEMBER))
-    app.add_handler(MessageHandler((filters.TEXT | filters.PHOTO) & ~filters.COMMAND, processar_texto))
-
+    app = build_application()
     print("BOT RODANDO...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
+
+
+vip = VipOnboarding(sys.modules[__name__])
 
 
 if __name__ == "__main__":

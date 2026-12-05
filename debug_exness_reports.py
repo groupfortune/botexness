@@ -24,8 +24,13 @@ def headers(token=None):
 def compact_response(response):
     print("status:", response.status_code)
     print("content-type:", response.headers.get("content-type"))
-    body = response.text.replace("\n", " ").strip()
-    print("body:", body[:500])
+    # Respostas de login podem conter JWT; relatorios podem conter dados pessoais.
+    # O diagnostico mostra apenas o formato, nunca valores da resposta.
+    try:
+        data = response.json()
+        print("campos:", ', '.join(sorted(data)) if isinstance(data, dict) else type(data).__name__)
+    except (ValueError, TypeError):
+        print("formato: resposta não JSON")
     print()
 
 

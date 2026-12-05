@@ -2,7 +2,7 @@
 
 Bot de Telegram para consultar o vinculo de clientes com uma conta parceira Exness, liberar convites para o canal VIP e oferecer suporte.
 
-Esta versao inicial corresponde aos arquivos Python existentes em `/var/www/bots/exness` na VPS. As dependencias listadas correspondem as versoes instaladas nesse ambiente.
+A base deste projeto foi importada de `/var/www/bots/exness` na VPS. As dependencias listadas correspondem as versoes instaladas nesse ambiente.
 
 ## Arquivos principais
 
@@ -10,6 +10,9 @@ Esta versao inicial corresponde aos arquivos Python existentes em `/var/www/bots
 - `bot_growth.py`: identificacao da origem de leads e resolucao de identificadores de clientes.
 - `bot_journeys.py`: orientacoes opcionais, inscricoes e controle de entregas.
 - `support_store.py`: historico e operacoes da caixa de atendimento.
+- `vip_flow.py`: regras de e-mail, vinculo e etapas do cadastro.
+- `vip_handlers.py`: cadastro guiado, consultas em segundo plano e admissao no VIP.
+- `vip_store.py`: estado persistente, eventos, protecao contra duplicidade e convites.
 - `backfill_client_uids.py`: preenchimento de identificadores de clientes antigos.
 - `debug_exness_reports.py`: diagnostico da integracao de relatorios.
 
@@ -39,3 +42,31 @@ python3 bot.py
 O bot existente na VPS e executado pelo gerenciador de processos atual. O vinculo com este repositorio nao configura deploy automatico. Nao inicie outro processo usando o mesmo token enquanto o bot de producao estiver ativo.
 
 Credenciais, historico de usuarios, bancos de dados, logs e backups permanecem fora do Git. O arquivo `.env.example` contem somente os nomes das configuracoes. As orientacoes automaticas possuem configuracao propria no banco e nao sao ativadas pela instalacao das dependencias.
+
+## Fluxo de entrada no VIP
+
+O menu retoma o cadastro a partir do e-mail salvo ou da aprovacao existente. Quem ja tem conta consulta o vinculo antes de receber orientacoes sobre parceiro. Falhas de API e respostas inconclusivas permitem tentar novamente ou pedir suporte, sem exigir outro cadastro.
+
+As consultas rodam em segundo plano, com ate quatro consultas simultaneas e uma consulta em andamento por pessoa. Repetir a mesma consulta exige um intervalo minimo de 30 segundos. Relatorios e disparos administrativos tambem rodam em segundo plano; somente uma campanha pode executar por vez.
+
+Novos convites expiram em 24 horas e utilizam solicitacao de entrada. O bot aprova automaticamente somente o Telegram ao qual o convite foi associado e que consta como aprovado. Convites de outros administradores continuam sob controle deles. Links antigos, emitidos antes desta versao, nao sao revogados em massa.
+
+Novas aprovacoes impedem reutilizar o mesmo e-mail ou identificador de cliente em outro Telegram. Duplicidades historicas sao preservadas para revisao humana. A confirmacao de vinculo continua sendo feita pela API Exness; ela nao constitui uma verificacao independente da titularidade do e-mail.
+
+O inicio da nova versao cria as tabelas adicionais `vip_states`, `vip_events` e `vip_invites`. Os registros existentes permanecem preservados. O usuario MySQL precisa de permissao de criacao dessas tabelas. O bot precisa da permissao `can_invite_users` para aprovar solicitacoes de entrada.
+
+## Medicao e acompanhamento
+
+- `/origens`: gera links para Instagram, YouTube e TikTok; aceita ate dez nomes de campanha como argumentos.
+- `/funil [dias]`: mostra uma coorte de cadastros e pessoas distintas por origem e acao observada. O padrao e 30 dias.
+- `/pausar_orientacoes`: pausa os lembretes opcionais. Acoes de cadastro nao cancelam uma inscricao ja consentida; pedidos de atendimento e duvidas pausam os envios.
+
+As origens so passam a ser identificadas quando os links de campanha sao compartilhados e utilizados. Eventos novos nao reconstroem o historico anterior. A ativacao das orientacoes e o envio de campanhas continuam sendo operacoes explicitas; nenhuma inscricao historica e reativada pela atualizacao.
+
+## Verificacao
+
+```sh
+python3 -m unittest discover -s tests -v
+```
+
+Os testes locais simulam Telegram e Exness. Os testes de MySQL sao opcionais e so executam com `EXNESS_TEST_MYSQL=1` e `MYSQL_DATABASE=botexness_test_...`, apontando para um banco descartavel previamente criado. Eles apagam apenas os dados desse banco de testes. Nunca configure esse modo com um banco real.

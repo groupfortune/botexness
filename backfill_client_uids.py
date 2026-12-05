@@ -5,6 +5,8 @@ import time
 import mysql.connector
 import requests
 from dotenv import load_dotenv
+from vip_flow import affiliation_status
+import vip_store
 
 
 load_dotenv()
@@ -111,7 +113,7 @@ def verificar_afiliado(email):
         return None
 
     data = response.json()
-    if not data.get("affiliation", False):
+    if affiliation_status(data) != 'vinculado':
         return None
 
     return data
@@ -143,17 +145,12 @@ def buscar_usuarios_sem_client_uid(limit=None):
 def atualizar_client_uid(telegram_id, client_uid):
     conn = get_db()
     cursor = conn.cursor()
-    cursor.execute(
-        """
-        UPDATE usuarios_aprovados
-        SET client_uid = %s
-        WHERE telegram_id = %s
-        """,
-        (client_uid, telegram_id)
-    )
-    conn.commit()
+    cursor.execute('SELECT email FROM usuarios_aprovados WHERE telegram_id=%s', (telegram_id,))
+    row = cursor.fetchone()
     cursor.close()
     conn.close()
+    if row:
+        vip_store.approve(telegram_id, row[0], client_uid)
 
 
 def main():
@@ -165,7 +162,8 @@ def main():
     parser.add_argument("--sleep", type=float, default=0.5, help="Pausa entre consultas para evitar rate limit.")
     args = parser.parse_args()
 
-    init_db()
+    if not args.dry_run:
+        init_db()
     usuarios = buscar_usuarios_sem_client_uid(args.limit)
 
     if not usuarios:
@@ -202,7 +200,12 @@ def main():
         else:
             client_uid = dados["client_uid"]
             if not args.dry_run:
-                atualizar_client_uid(telegram_id, client_uid)
+                try:
+                    atualizar_client_uid(telegram_id, client_uid)
+                except vip_store.AccountAlreadyLinked:
+                    erros += 1
+                    print('  Identificador já associado a outro cadastro; revisar com o suporte.')
+                    continue
             atualizados += 1
             print(f"  client_uid encontrado: {client_uid}")
 

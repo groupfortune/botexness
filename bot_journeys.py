@@ -16,7 +16,7 @@ from dotenv import load_dotenv
 
 KEYS = ('welcome', 'cadastro', 'canal')
 LABELS = {'welcome': 'Boas-vindas', 'cadastro': 'Ajuda com cadastro', 'canal': 'Acesso ao canal'}
-FOOTER = '\n\nPara pausar, responda a esta mensagem. Para sair, use /parar_orientacoes.'
+FOOTER = '\n\nPara pausar, use /pausar_orientacoes ou peça atendimento com /suporte. Para sair, use /parar_orientacoes.'
 PENDING_REPLIES = set()
 DEFAULT_JOURNEYS = [
     {'key': 'welcome', 'label': LABELS['welcome'], 'steps': [
