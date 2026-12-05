@@ -5,11 +5,16 @@ from datetime import datetime, timedelta, timezone
 from telegram import InlineKeyboardButton as Button, InlineKeyboardMarkup as Keyboard
 
 import vip_store as store
-from vip_flow import member_is_present, normalize_email
+from vip_flow import WHATSAPP_SUPPORT_URL, member_is_present, normalize_email
+
+
+def whatsapp_button():
+    return Button('💬 Ajuda no WhatsApp', url=WHATSAPP_SUPPORT_URL)
 
 
 def keyboard(rows):
-    return Keyboard([[Button(label, callback_data=action) for label, action in row] for row in rows])
+    return Keyboard([[whatsapp_button() if action == 'falar_suporte' else Button(label, callback_data=action)
+                      for label, action in row] for row in rows])
 
 
 def signup_keyboard(signup_url, rows):
@@ -41,6 +46,15 @@ class VipOnboarding:
     async def acknowledge(self, update):
         if update.callback_query:
             await update.callback_query.answer()
+
+    async def whatsapp_support(self, update, context):
+        await self.acknowledge(update)
+        await self.record(update.effective_user.id, 'suporte_aberto', str(update.update_id))
+        await update.effective_message.reply_text(
+            'Para receber ajuda, fale com nosso atendimento pelo WhatsApp: +55 47 98472-7713.\n\n'
+            'Toque no botão abaixo para abrir a conversa.',
+            reply_markup=Keyboard([[whatsapp_button()],
+                                   [Button('Voltar ao cadastro', callback_data='menu_vip')]]))
 
     async def menu(self, update, context):
         await self.acknowledge(update)
@@ -96,7 +110,7 @@ class VipOnboarding:
         rows = [[Button('🚀 Abrir cadastro Exness', url=self.legacy.EXNESS_SIGNUP_URL)],
                 [Button('✅ Já criei: verificar meu e-mail', callback_data='ja_criei_conta')],
                 [Button('Já tenho conta', callback_data='ja_tenho_conta')],
-                [Button('Preciso de ajuda', callback_data='falar_suporte')]]
+                [whatsapp_button()]]
         await update.effective_message.reply_text(
             'Etapa 1 de 3: criar sua conta\n\nAbra o cadastro pelo botão abaixo. '
             'Depois de concluir, volte aqui e toque em “Já criei”.\n\n'
@@ -127,7 +141,7 @@ class VipOnboarding:
         if self.legacy.EXNESS_TUTORIAL_VIDEO_URL:
             rows.append([Button('▶️ Ver tutorial', url=self.legacy.EXNESS_TUTORIAL_VIDEO_URL)])
         rows.extend([[Button('🔎 Já solicitei: verificar vínculo', callback_data='verificar_novamente')],
-                     [Button('💬 Preciso de ajuda', callback_data='falar_suporte')],
+                     [whatsapp_button()],
                      [Button('✏️ Corrigir meu e-mail', callback_data='corrigir_email')]])
         await update.effective_message.reply_text(
             'Se o e-mail estiver correto e o vínculo ainda não aparecer, entre na sua área pessoal da Exness '
@@ -268,7 +282,7 @@ class VipOnboarding:
                                      'O bot confirma automaticamente o Telegram aprovado. O convite vale por 24 horas. '
                                      'Se precisar de outro, use /convite.',
                                      reply_markup=Keyboard([[Button('✅ Entrar no VIP', url=link)],
-                                                            [Button('Preciso de ajuda', callback_data='falar_suporte')]]))
+                                                            [whatsapp_button()]]))
             await self.record(telegram_id, 'convite_entregue')
         except Exception:
             print('[vip] Convite indisponível; aprovação preservada.')

@@ -1,6 +1,8 @@
 """Regras do cadastro VIP, independentes de Telegram, MySQL e rede."""
 import re
 
+WHATSAPP_SUPPORT_URL = 'https://wa.me/5547984727713'
+
 EMAIL = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?\.[A-Za-z]{2,63}$")
 EMAIL_IN_TEXT = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,63}")
 ACCOUNT_ACTIONS = frozenset({

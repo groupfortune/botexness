@@ -3,7 +3,7 @@ from bot_growth import source_from_args, resolve_uid
 import bot_journeys
 import vip_store
 from vip_flow import affiliation_status, is_progress_action, normalize_email, member_is_present
-from vip_handlers import VipOnboarding
+from vip_handlers import VipOnboarding, whatsapp_button
 import os
 import re
 import sys
@@ -1081,7 +1081,7 @@ def teclado_menu_usuario():
         [InlineKeyboardButton("✅ Já criei minha conta", callback_data="ja_criei_conta")],
         [InlineKeyboardButton("🔁 Já tenho conta Exness", callback_data="ja_tenho_conta")],
         [InlineKeyboardButton("🔗 Receber convite do canal", callback_data="receber_convite_canal")],
-        [InlineKeyboardButton("💬 Falar com suporte", callback_data="falar_suporte")],
+        [whatsapp_button()],
         [InlineKeyboardButton("📘 Receber orientações opcionais", callback_data="journey_optin")],
     ])
 
@@ -1089,7 +1089,7 @@ def teclado_menu_usuario():
 def teclado_cta_exness():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("▶️ Retomar meu cadastro", callback_data="menu_vip")],
-        [InlineKeyboardButton("💬 Preciso de ajuda", callback_data="falar_suporte")],
+        [whatsapp_button()],
     ])
 
 
@@ -1405,66 +1405,15 @@ def support_topic_keyboard():
 
 
 async def support_topic_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    if not query.message or query.message.chat.type != "private":
-        await query.answer("Use o suporte na conversa privada com o bot.")
-        return
-    topic = query.data.removeprefix("support_topic:")
-    if topic not in support_topics() or topic == "unclassified":
-        await query.answer("Assunto inválido.")
-        return
-    await query.answer()
-    try:
-        result = await asyncio.to_thread(support_assign_topic, {
-            "telegram_id": str(query.from_user.id), "topic": topic,
-            "event_key": "topic:" + str(query.id)
-        })
-    except Exception:
-        await query.message.reply_text("Não consegui registrar o assunto agora. Pode escrever sua dúvida por aqui; o atendimento continua disponível.")
-        return
-    if result.get("duplicate"):
-        return
-    await asyncio.to_thread(vip_store.set_mode, query.from_user.id, 'support')
-    await query.message.reply_text(
-        "Assunto registrado: " + support_topics()[result["topic"]] + ".\n\n"
-        "Pode mandar sua dúvida nesta conversa. A equipe responderá por aqui."
-    )
+    await vip.whatsapp_support(update, context)
 
 
 async def falar_suporte_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-    if not query.message or query.message.chat.type != "private":
-        return
-    await asyncio.to_thread(registrar_lead_inicio, query.from_user)
-    await asyncio.to_thread(vip_store.set_mode, query.from_user.id, 'support')
-    current = await asyncio.to_thread(vip_store.state, query.from_user.id)
-    description = "Solicitou atendimento pelo bot. Última consulta: " + str(current.get('validation_status') or 'não realizada')
-    if current.get('ultimo_email'):
-        description += ". E-mail informado: " + current['ultimo_email']
-    await asyncio.to_thread(safe_support_incoming, query.from_user, None, "event", description)
-    await vip.record(query.from_user.id, 'suporte_aberto', str(update.update_id))
-    await query.message.reply_text(
-        "Qual é o assunto do atendimento? Escolha abaixo ou escreva sua dúvida diretamente nesta conversa.",
-        reply_markup=support_topic_keyboard()
-    )
+    await vip.whatsapp_support(update, context)
 
 
 async def suporte(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not update.message or update.effective_chat.type != "private":
-        return
-    await asyncio.to_thread(registrar_lead_inicio, update.effective_user)
-    await asyncio.to_thread(vip_store.set_mode, update.effective_user.id, 'support')
-    current = await asyncio.to_thread(vip_store.state, update.effective_user.id)
-    description = "Solicitou atendimento pelo bot. Última consulta: " + str(current.get('validation_status') or 'não realizada')
-    if current.get('ultimo_email'):
-        description += ". E-mail informado: " + current['ultimo_email']
-    await asyncio.to_thread(safe_support_incoming, update.effective_user, update.message.message_id, "event", description)
-    await vip.record(update.effective_user.id, 'suporte_aberto', str(update.update_id))
-    await update.message.reply_text(
-        "Qual é o assunto do atendimento? Escolha abaixo ou escreva sua dúvida diretamente nesta conversa.",
-        reply_markup=support_topic_keyboard()
-    )
+    await vip.whatsapp_support(update, context)
 
 
 async def meu_id(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -2547,7 +2496,7 @@ async def configurar_menu(app):
     comandos_usuario = [
         BotCommand("start", "Abrir menu principal"),
         BotCommand("convite", "Receber convite do canal"),
-        BotCommand("suporte", "Falar com suporte"),
+        BotCommand("suporte", "Ajuda pelo WhatsApp"),
         BotCommand("orientacoes", "Receber orientações opcionais"),
         BotCommand("pausar_orientacoes", "Pausar orientações opcionais"),
         BotCommand("parar_orientacoes", "Sair das orientações opcionais"),

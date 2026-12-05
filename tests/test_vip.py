@@ -17,7 +17,7 @@ import bot
 import debug_exness_reports
 import vip_store
 from vip_flow import affiliation_status, is_progress_action, normalize_email, same_uid
-from vip_handlers import VipOnboarding
+from vip_handlers import VipOnboarding, recovery_keyboard
 
 
 def current(**kwargs):
@@ -143,6 +143,35 @@ class Handlers(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first.url, 'https://one.exnessonelink.com/a/53a4w57r66')
         self.assertIsNone(first.callback_data)
         self.assertIn('pelo meu link', args.args[0])
+
+    async def test_main_menu_help_opens_whatsapp_directly_and_keeps_referral_first(self):
+        update, context = fixture('/start')
+        await self.vip.menu(update, context)
+        rows = update.message.reply_text.call_args.kwargs['reply_markup'].inline_keyboard
+        self.assertEqual(rows[0][0].url, bot.EXNESS_SIGNUP_URL)
+        help_button = rows[-1][0]
+        self.assertEqual(help_button.url, 'https://wa.me/5547984727713')
+        self.assertIsNone(help_button.callback_data)
+
+    async def test_validation_recovery_help_uses_the_same_whatsapp_number(self):
+        markup = recovery_keyboard(partner_help=True)
+        buttons = [button for row in markup.inline_keyboard for button in row]
+        help_buttons = [button for button in buttons if button.url]
+        self.assertEqual(len(help_buttons), 1)
+        self.assertEqual(help_buttons[0].url, 'https://wa.me/5547984727713')
+
+    async def test_old_support_button_and_command_redirect_to_whatsapp(self):
+        for callback in ('falar_suporte', None):
+            update, context = fixture('/suporte', callback=callback)
+            if callback:
+                await bot.falar_suporte_callback(update, context)
+                update.callback_query.answer.assert_awaited_once()
+            else:
+                await bot.suporte(update, context)
+            reply = update.effective_message.reply_text.call_args
+            self.assertEqual(reply.kwargs['reply_markup'].inline_keyboard[0][0].url, 'https://wa.me/5547984727713')
+            self.assertNotIn('assunto do atendimento', reply.args[0])
+            vip_store.set_mode.assert_not_called()
 
     async def test_returning_unapproved_user_keeps_direct_signup_link_visible(self):
         vip_store.state.return_value = current(ultimo_email='a@example.invalid')
@@ -276,7 +305,8 @@ class Handlers(unittest.IsolatedAsyncioTestCase):
         await self.vip.send_invite(update.message, context.bot, 9001)
         context.bot.revoke_chat_invite_link.assert_awaited_once()
         markup = update.message.reply_text.call_args.kwargs['reply_markup']
-        self.assertFalse(any(b.url for row in markup.inline_keyboard for b in row))
+        urls = [button.url for row in markup.inline_keyboard for button in row if button.url]
+        self.assertEqual(urls, ['https://wa.me/5547984727713'])
 
     async def test_existing_valid_invite_is_reused(self):
         vip_store.active_invite.return_value = 'https://t.me/+existing'

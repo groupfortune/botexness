@@ -55,13 +55,15 @@ Novos convites expiram em 24 horas e utilizam solicitacao de entrada. O bot apro
 
 Novas aprovacoes impedem reutilizar o mesmo e-mail ou identificador de cliente em outro Telegram. Duplicidades historicas sao preservadas para revisao humana. A confirmacao de vinculo continua sendo feita pela API Exness; ela nao constitui uma verificacao independente da titularidade do e-mail.
 
+Os botoes de ajuda abrem diretamente o WhatsApp do atendimento em `https://wa.me/5547984727713`. O comando `/suporte` e os botoes de atendimento em mensagens antigas tambem apresentam esse contato. Nenhuma mensagem e enviada automaticamente ao WhatsApp; a pessoa abre a conversa e escreve sua duvida. O historico de mensagens recebidas no Telegram permanece disponivel na caixa existente.
+
 O inicio da nova versao cria as tabelas adicionais `vip_states`, `vip_events` e `vip_invites`. Os registros existentes permanecem preservados. O usuario MySQL precisa de permissao de criacao dessas tabelas. O bot precisa da permissao `can_invite_users` para aprovar solicitacoes de entrada.
 
 ## Medicao e acompanhamento
 
 - `/origens`: gera links para Instagram, YouTube e TikTok; aceita ate dez nomes de campanha como argumentos.
 - `/funil [dias]`: mostra uma coorte de cadastros e pessoas distintas por origem e acao observada. O padrao e 30 dias.
-- `/pausar_orientacoes`: pausa os lembretes opcionais. Acoes de cadastro nao cancelam uma inscricao ja consentida; pedidos de atendimento e duvidas pausam os envios.
+- `/pausar_orientacoes`: pausa os lembretes opcionais. Acoes de cadastro nao cancelam uma inscricao ja consentida; `/suporte` e duvidas recebidas pelo bot pausam os envios. Cliques diretos em links externos nao geram eventos no Telegram.
 
 As origens so passam a ser identificadas quando os links de campanha sao compartilhados e utilizados. Eventos novos nao reconstroem o historico anterior. A ativacao das orientacoes e o envio de campanhas continuam sendo operacoes explicitas; nenhuma inscricao historica e reativada pela atualizacao.
 
