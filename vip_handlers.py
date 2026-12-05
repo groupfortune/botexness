@@ -12,13 +12,18 @@ def keyboard(rows):
     return Keyboard([[Button(label, callback_data=action) for label, action in row] for row in rows])
 
 
-def recovery_keyboard(partner_help=False):
+def signup_keyboard(signup_url, rows):
+    return Keyboard([[Button('🚀 Criar conta Exness pelo meu link', url=signup_url)],
+                     *keyboard(rows).inline_keyboard])
+
+
+def recovery_keyboard(partner_help=False, signup_url=None):
     rows = [[('🔎 Verificar novamente', 'verificar_novamente')],
             [('✏️ Corrigir e-mail', 'corrigir_email')]]
     if partner_help:
         rows.append([('Como consultar meu parceiro?', 'ajuda_parceiro')])
     rows.extend([[('💬 Preciso de ajuda', 'falar_suporte')], [('Voltar ao início', 'menu_vip')]])
-    return keyboard(rows)
+    return signup_keyboard(signup_url, rows) if signup_url else keyboard(rows)
 
 
 class VipOnboarding:
@@ -60,26 +65,30 @@ class VipOnboarding:
             except Exception:
                 text = '✅ Seu cadastro já está aprovado.\n\nReceba seu convite pelo botão abaixo.'
             rows = [[('🔗 Entrar no VIP', 'receber_convite_canal')], [('💬 Falar com suporte', 'falar_suporte')]]
+            markup = keyboard(rows)
         elif current['ultimo_email']:
             text = ('🔎 Etapa 2 de 3: verificar seu cadastro\n\n'
                     f"E-mail informado: {current['ultimo_email']}\n\n"
-                    'Você pode consultar o vínculo novamente ou corrigir o e-mail. Não precisa recomeçar o cadastro.')
-            await update.effective_message.reply_text(text, reply_markup=recovery_keyboard())
+                    'Se ainda não criou sua conta pelo meu link, comece pelo primeiro botão. '
+                    'Se já criou, consulte o vínculo novamente ou corrija o e-mail informado.')
+            await update.effective_message.reply_text(text, reply_markup=recovery_keyboard(signup_url=self.legacy.EXNESS_SIGNUP_URL))
             return
         elif current['ja_criei_at']:
             await self.ask_email(update, context, acknowledge=False, register=False)
             return
         else:
             text = ('👋 Bem-vindo ao VIP de operações ao vivo de Forex!\n\n'
-                    'Para liberar seu acesso, o bot consulta se sua conta Exness está vinculada ao nosso parceiro.\n\n'
-                    '1. Crie sua conta ou use uma conta existente.\n'
-                    '2. Envie o e-mail cadastrado para consultar o vínculo.\n'
-                    '3. Com a aprovação, entre no VIP pelo convite.\n\n'
-                    'Etapa 1 de 3: escolha como começar. Nunca envie sua senha.')
-            rows = [[('🚀 Quero criar minha conta', 'criar_conta')],
-                    [('✅ Já tenho conta Exness', 'ja_tenho_conta')],
+                    'Comece criando sua conta Exness pelo meu link para vincular seu cadastro ao nosso parceiro.\n\n'
+                    '1. Toque em “Criar conta Exness pelo meu link” e conclua o cadastro.\n'
+                    '2. Volte aqui, toque em “Já criei minha conta” e envie o e-mail cadastrado.\n'
+                    '3. Com o vínculo confirmado, receba o convite e entre no VIP.\n\n'
+                    'Etapa 1 de 3: criar sua conta pelo meu link. Nunca envie sua senha.\n\n'
+                    'Já possui conta? Use a opção abaixo para consultar o vínculo.')
+            rows = [[('✅ Já criei minha conta', 'ja_criei_conta')],
+                    [('🔁 Já tenho conta Exness', 'ja_tenho_conta')],
                     [('💬 Preciso de ajuda', 'falar_suporte')]]
-        await update.effective_message.reply_text(text, reply_markup=keyboard(rows))
+            markup = signup_keyboard(self.legacy.EXNESS_SIGNUP_URL, rows)
+        await update.effective_message.reply_text(text, reply_markup=markup)
 
     async def create_account(self, update, context):
         await self.acknowledge(update)
@@ -107,8 +116,10 @@ class VipOnboarding:
         await update.effective_message.reply_text(
             'Etapa 2 de 3: consultar sua conta\n\nEnvie o e-mail cadastrado na Exness. '
             'Vou verificar seu vínculo antes de orientar qualquer alteração.\n\n'
+            'Se ainda não criou sua conta pelo meu link, use o primeiro botão e depois volte para enviar o e-mail.\n\n'
             'Exemplo: seuemail@gmail.com\nNunca envie sua senha.',
-            reply_markup=keyboard([[('💬 Preciso de ajuda', 'falar_suporte')], [('Voltar ao início', 'menu_vip')]]))
+            reply_markup=signup_keyboard(self.legacy.EXNESS_SIGNUP_URL,
+                                         [[('💬 Preciso de ajuda', 'falar_suporte')], [('Voltar ao início', 'menu_vip')]]))
 
     async def partner_help(self, update, context):
         await self.acknowledge(update)

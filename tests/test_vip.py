@@ -134,6 +134,29 @@ class Handlers(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('Trocar parceiro', text)
         self.assertNotIn('3 dias', text)
 
+    async def test_signup_is_first_action_and_opens_exact_partner_link_directly(self):
+        update, context = fixture('/start')
+        await self.vip.menu(update, context)
+        args = update.message.reply_text.call_args
+        first = args.kwargs['reply_markup'].inline_keyboard[0][0]
+        self.assertEqual(first.url, bot.EXNESS_SIGNUP_URL)
+        self.assertEqual(first.url, 'https://one.exnessonelink.com/a/53a4w57r66')
+        self.assertIsNone(first.callback_data)
+        self.assertIn('pelo meu link', args.args[0])
+
+    async def test_returning_unapproved_user_keeps_direct_signup_link_visible(self):
+        vip_store.state.return_value = current(ultimo_email='a@example.invalid')
+        update, context = fixture('/start')
+        await self.vip.menu(update, context)
+        first = update.message.reply_text.call_args.kwargs['reply_markup'].inline_keyboard[0][0]
+        self.assertEqual(first.url, bot.EXNESS_SIGNUP_URL)
+
+    async def test_email_step_keeps_partner_link_available(self):
+        update, context = fixture(callback='ja_criei_conta')
+        await self.vip.ask_email(update, context)
+        first = update.effective_message.reply_text.call_args.kwargs['reply_markup'].inline_keyboard[0][0]
+        self.assertEqual(first.url, bot.EXNESS_SIGNUP_URL)
+
     async def test_approved_menu_never_sends_user_back_to_signup(self):
         vip_store.state.return_value = current(approved=True)
         update, context = fixture('/start')

@@ -47,6 +47,8 @@ Credenciais, historico de usuarios, bancos de dados, logs e backups permanecem f
 
 O menu retoma o cadastro a partir do e-mail salvo ou da aprovacao existente. Quem ja tem conta consulta o vinculo antes de receber orientacoes sobre parceiro. Falhas de API e respostas inconclusivas permitem tentar novamente ou pedir suporte, sem exigir outro cadastro.
 
+Para pessoas ainda nao aprovadas, o cadastro pelo link de indicacao aparece em destaque no inicio e na retomada do cadastro. O primeiro botao abre diretamente a Exness, sem uma tela intermediaria. Depois de criar a conta, a pessoa retorna ao bot para informar o e-mail e consultar o vinculo.
+
 As consultas rodam em segundo plano, com ate quatro consultas simultaneas e uma consulta em andamento por pessoa. Repetir a mesma consulta exige um intervalo minimo de 30 segundos. Relatorios e disparos administrativos tambem rodam em segundo plano; somente uma campanha pode executar por vez.
 
 Novos convites expiram em 24 horas e utilizam solicitacao de entrada. O bot aprova automaticamente somente o Telegram ao qual o convite foi associado e que consta como aprovado. Convites de outros administradores continuam sob controle deles. Links antigos, emitidos antes desta versao, nao sao revogados em massa.
