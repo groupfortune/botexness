@@ -1,0 +1,40 @@
+# Credenciais e configuracao privada
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.aws/
+
+# Python e ambientes locais
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+build/
+dist/
+
+# Dados, logs e backups de producao
+*.log
+logs/
+*.pid
+*.lock
+*.sql
+*.sql.gz
+*.sqlite
+*.sqlite3
+*.db
+*.tar.gz
+*.tgz
+backups/
+.growth-backups/
+.support-backups/
+.sixth/
+
+# Sistema operacional
+.DS_Store
